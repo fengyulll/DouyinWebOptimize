@@ -1,20 +1,22 @@
 // ==UserScript==
 // @name         抖音网页版个人优化
 // @namespace    https://greasyfork.org/zh-CN/users/1662248-fengyulll
-// @version      9.56
+// @version      9.57
 // @author       fengyulll
 // @description  抖音网页版个人优化：侧栏悬浮、播放器增强、自动跳过广告/直播、直播间真实人数与消息过滤
 // @license      MIT
 // @match        https://live.douyin.com/*
 // @match        https://www.douyin.com/*
-// @grant        none
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @sandbox      raw
 // @run-at       document-start
 // @noframes
 // @downloadURL https://update.greasyfork.org/scripts/604370/%E6%8A%96%E9%9F%B3%E7%BD%91%E9%A1%B5%E7%89%88%E4%B8%AA%E4%BA%BA%E4%BC%98%E5%8C%96.user.js
 // @updateURL https://update.greasyfork.org/scripts/604370/%E6%8A%96%E9%9F%B3%E7%BD%91%E9%A1%B5%E7%89%88%E4%B8%AA%E4%BA%BA%E4%BC%98%E5%8C%96.meta.js
 // ==/UserScript==
 
-(function () {
+(function (window) {
     'use strict';
 
     /* =====================================================================
@@ -783,6 +785,46 @@
         if (config.detachCam) {
             css.push(`
                 div:has(> .xydy-cam-detached) { overflow: visible !important; }
+                .xydy-cam-detached {
+                    visibility: visible !important;
+                    opacity: 1 !important;
+                    pointer-events: auto !important;
+                }
+                .xydy-cam-detached * {
+                    cursor: inherit !important;
+                }
+                .xydy-cam-anc-ovf {
+                    overflow: visible !important;
+                    clip-path: none !important;
+                }
+                .xydy-cam-anc-hidden {
+                    display: block !important;
+                    width: 0 !important;
+                    min-width: 0 !important;
+                    max-width: 0 !important;
+                    height: 0 !important;
+                    min-height: 0 !important;
+                    max-height: 0 !important;
+                    padding: 0 !important;
+                    margin: 0 !important;
+                    border: 0 !important;
+                    flex: 0 0 0px !important;
+                    overflow: visible !important;
+                    clip-path: none !important;
+                    content-visibility: visible !important;
+                    visibility: hidden !important;
+                    pointer-events: none !important;
+                }
+                .xydy-cam-anc-opacity {
+                    opacity: 1 !important;
+                    visibility: hidden !important;
+                    pointer-events: none !important;
+                    overflow: visible !important;
+                }
+                .xydy-cam-anc-hidden > :not(.xydy-cam-detached):not(:has(.xydy-cam-detached)),
+                .xydy-cam-anc-opacity > :not(.xydy-cam-detached):not(:has(.xydy-cam-detached)) {
+                    display: none !important;
+                }
             `);
         }
 
@@ -8393,8 +8435,8 @@
     /* ---- 7.9 静默礼物声音（幂等、只静音不阻断） ----
      * v9.19：先判开关与页面，不满足直接原样 play()。旧版每个 play 都做一次
      * getBoundingClientRect，直播礼物音效密集时等于每秒几十次强制布局。 */
-    if (!HTMLMediaElement.prototype.play.__gmWrapped) {
-        const originalPlay = HTMLMediaElement.prototype.play;
+    if (window.HTMLMediaElement && !window.HTMLMediaElement.prototype.play.__gmWrapped) {
+        const originalPlay = window.HTMLMediaElement.prototype.play;
         function wrappedPlay() {
             if (config.hideGiftAudio && isLivePage()) {
                 try {
@@ -8415,7 +8457,7 @@
             return originalPlay.apply(this, arguments);
         }
         wrappedPlay.__gmWrapped = true;
-        HTMLMediaElement.prototype.play = wrappedPlay;
+        window.HTMLMediaElement.prototype.play = wrappedPlay;
     }
 
     function muteGiftAudios() {
@@ -8472,6 +8514,62 @@
         for (const k of Object.keys(map))
             el.style.setProperty(k, map[k], 'important');
     }
+    function camIsContainingBlock(st) {
+        return !!st && (
+            (st.transform && st.transform !== 'none') ||
+            (st.perspective && st.perspective !== 'none') ||
+            (st.filter && st.filter !== 'none') ||
+            (st.backdropFilter && st.backdropFilter !== 'none') ||
+            /paint|layout|strict|content/.test(st.contain || '') ||
+            /transform|perspective|filter/.test(st.willChange || '')
+        );
+    }
+    const CAM_ANC_CLASSES = ['xydy-cam-anc-hidden', 'xydy-cam-anc-opacity', 'xydy-cam-anc-ovf'];
+    function clearCamAncestors() {
+        try {
+            document.querySelectorAll('.' + CAM_ANC_CLASSES.join(', .')).forEach(n => {
+                n.classList.remove(...CAM_ANC_CLASSES);
+            });
+        } catch (e) {}
+    }
+    function camChatAncestors(el) {
+        const list = [];
+        const main = findActiveVideo();
+        let cur = el && el.parentElement, d = 0;
+        while (cur && cur !== document.body && cur !== document.documentElement && d++ < 12) {
+            if (cur.getAttribute && cur.getAttribute('data-e2e') === 'living-container') break;
+            if (main && cur.contains(main)) break;
+            list.push(cur);
+            cur = cur.parentElement;
+        }
+        return list;
+    }
+    /* 折叠聊天室时，抖音会把右侧栏 display:none / 压成 width:0 / opacity:0 / overflow:hidden，
+       连带把浮出的摄像头小窗一起藏掉。这里仅对聊天室祖先按需保活、隐藏非摄像头兄弟节点，
+       展开后自动撤掉标记恢复原生布局。 */
+    function camEnsureAncestors(el) {
+        const ancs = camChatAncestors(el);
+        for (const a of ancs) a.classList.remove(...CAM_ANC_CLASSES);
+        let hiddenAbove = false;
+        for (let i = ancs.length - 1; i >= 0; i--) {
+            const a = ancs[i];
+            let cs = null, r = null;
+            try { cs = getComputedStyle(a); r = a.getBoundingClientRect(); } catch (e) { continue; }
+            if (!cs) continue;
+            if (cs.display === 'none' || cs.contentVisibility === 'hidden' ||
+                (!hiddenAbove && r && r.width < 10)) {
+                a.classList.add('xydy-cam-anc-hidden');
+                hiddenAbove = true;
+            } else if (!hiddenAbove && parseFloat(cs.opacity) < 0.05) {
+                a.classList.add('xydy-cam-anc-opacity');
+                hiddenAbove = true;
+            } else if (camIsContainingBlock(cs) && (
+                cs.overflow !== 'visible' || cs.overflowX !== 'visible' ||
+                cs.overflowY !== 'visible' || (cs.clipPath && cs.clipPath !== 'none'))) {
+                a.classList.add('xydy-cam-anc-ovf');
+            }
+        }
+    }
     /* fixed 的参照物不一定是视口：祖先里只要有 transform / filter / contain /
        will-change，它就成了 fixed 的包含块，left/top 必须减去它的视口原点，
        否则浮窗会整体偏移（抖音的播放器/聊天列大量用 transform，这个坑必踩）。 */
@@ -8481,13 +8579,7 @@
             let st;
             try { st = getComputedStyle(cur); } catch (e) { break; }
             if (!st) break;
-            const hasBlock = (st.transform && st.transform !== 'none') ||
-                (st.perspective && st.perspective !== 'none') ||
-                (st.filter && st.filter !== 'none') ||
-                (st.backdropFilter && st.backdropFilter !== 'none') ||
-                /paint|layout|strict|content/.test(st.contain || '') ||
-                /transform|perspective|filter/.test(st.willChange || '');
-            if (hasBlock) {
+            if (camIsContainingBlock(st)) {
                 const r = cur.getBoundingClientRect();
                 return { x: r.left + (cur.clientLeft || 0), y: r.top + (cur.clientTop || 0) };
             }
@@ -8516,7 +8608,16 @@
         }
         return { w: w, h: h };
     }
+    function camVideoAspect(el) {
+        const v = el && el.querySelector && el.querySelector('video');
+        if (v && v.videoWidth > 20 && v.videoHeight > 20) {
+            const r = v.videoHeight / v.videoWidth;
+            if (r > 0.25 && r < 4) return r;
+        }
+        return 0;
+    }
     function camNatSize(el) {
+        const vr = camVideoAspect(el);
         if (!el.__gmCamNat) {
             let w = 0, h = 0;
             try {
@@ -8526,15 +8627,26 @@
             if (w < 40 || h < 30) {
                 w = el.offsetWidth || w; h = el.offsetHeight || h;
             }
-            el.__gmCamNat = { w: Math.max(40, w), h: Math.max(30, h) };
+            if (w < 80 || h < 50) return null;
+            el.__gmCamNat = { w: w, h: h };
         }
-        /* 只许长大，不许缩回：16:9 占位 → 真实比例、换摄像头都会变高。
-           给个上限（不超过宽度的 2 倍）防止跟着自己写的 height 无限长。 */
+        /* 按真实视频比例限制高度：允许 16:9 占位 → 真实比例长高，
+           但防止聊天室折叠/展开瞬间的异常高度锁死成畸形竖屏，漂移时自动复原。 */
         const content = camContentSize(el);
         if (content.w > el.__gmCamNat.w + 2)
             el.__gmCamNat.w = Math.round(Math.min(content.w, el.__gmCamNat.w * 2));
-        if (content.h > el.__gmCamNat.h + 2)
-            el.__gmCamNat.h = Math.round(Math.min(content.h, el.__gmCamNat.w * 2));
+        const maxH = vr
+            ? Math.round(el.__gmCamNat.w * Math.min(2, vr * 1.15))
+            : Math.round(el.__gmCamNat.w * 1.5);
+        if (content.h > el.__gmCamNat.h + 2 && content.h <= maxH)
+            el.__gmCamNat.h = Math.round(content.h);
+        if (vr) {
+            const expH = Math.round(el.__gmCamNat.w * vr);
+            if (el.__gmCamNat.h > Math.round(expH * 1.2) ||
+                el.__gmCamNat.h < Math.round(expH * 0.5)) {
+                el.__gmCamNat.h = expH;
+            }
+        }
         return el.__gmCamNat;
     }
 
@@ -8569,14 +8681,18 @@
         }
         el.classList.add(CAM_CLASS);
         const nat = camNatSize(el);
-        /* 底色：原壳子本来就是透明的话（聊天列里看不出来），浮到视频上就会
-           透出后面的画面，补一块黑底；本来有底色就沿用页面自己的。 */
-        if (!el.__gmCamBg) {
-            let bg = '';
-            try { bg = getComputedStyle(el).backgroundColor || ''; } catch (e) {}
-            el.__gmCamBg = (!bg || /^transparent$|rgba\(0,\s*0,\s*0,\s*0\)/.test(bg))
-                ? '#000' : bg;
-        }
+        if (!nat) return;
+        /* 圆角取外壳与内层视频容器里的较大值，外壳背景保持透明，避免圆角外露出黑边 */
+        let rad = 10;
+        try {
+            const nodes = [el, ...el.children, el.querySelector('video')].filter(Boolean);
+            for (const n of nodes) {
+                if (n !== el && ((n.offsetWidth || 0) < nat.w * 0.8 || (n.offsetHeight || 0) < nat.h * 0.8))
+                    continue;
+                const br = parseFloat(getComputedStyle(n).borderTopLeftRadius) || 0;
+                if (br > rad && br <= 40) rad = Math.round(br);
+            }
+        } catch (e) {}
         const dw = Math.max(90, Math.round(pos.w || nat.w));
         const dh = Math.max(60, Math.round(pos.h || nat.h));
         /* 取两个方向里较大的比例：无论往右下拖宽还是拖高，整个窗都跟着长 */
@@ -8598,10 +8714,10 @@
                          Math.round(pos.top - oy * k - off.y) + 'px) scale(' + k.toFixed(4) + ')',
             'clip-path': 'none',
             'z-index': '2147482000',
-            'cursor': 'move', 'user-select': 'none',
+            'cursor': el.__gmCamCursor || 'move', 'user-select': 'none',
             'box-shadow': '0 10px 30px rgba(0,0,0,.6)',
-            'border-radius': '10px', 'overflow': 'hidden',
-            'background': el.__gmCamBg || '#000',
+            'border-radius': rad + 'px', 'overflow': 'hidden',
+            'background': 'transparent',
             'transition': 'none', 'resize': 'none'
         });
         /* 记住「视觉尺寸」，拖动/改大小/复位都以它为准。
@@ -8615,6 +8731,8 @@
     function clearCamBox(el) {
         if (!el) return;
         el.classList.remove(CAM_CLASS);
+        clearCamAncestors();
+        unwatchCamTree();
         const m = el.__gmCamCss;
         if (!m) return;
         for (const k of CAM_PROPS) {
@@ -8714,6 +8832,46 @@
         return best;
     }
 
+    /* 监听聊天室折叠/展开与 React 重渲染：不再等 1500ms 轮询，下一帧立即同步位置、尺寸与祖先可见性 */
+    let camObs = null, camWatchedEl = null, camSyncRaf = 0, camSyncTimers = [];
+    function unwatchCamTree() {
+        if (camObs) { try { camObs.disconnect(); } catch (e) {} camObs = null; }
+        camWatchedEl = null;
+        if (camSyncRaf) { cancelAnimationFrame(camSyncRaf); camSyncRaf = 0; }
+        for (const id of camSyncTimers) clearTimeout(id);
+        camSyncTimers = [];
+    }
+    function scheduleCamSync() {
+        if (camDrag || camResize || !config.detachCam) return;
+        if (!camSyncRaf) {
+            camSyncRaf = requestAnimationFrame(() => {
+                camSyncRaf = 0;
+                safeRun(applyCamDetach);
+            });
+        }
+        for (const id of camSyncTimers) clearTimeout(id);
+        camSyncTimers = [80, 220, 450].map(ms => setTimeout(() => {
+            if (!camDrag && !camResize) safeRun(applyCamDetach);
+        }, ms));
+    }
+    function watchCamTree(el) {
+        if (!el || camWatchedEl === el) return;
+        unwatchCamTree();
+        camWatchedEl = el;
+        try {
+            camObs = new MutationObserver(() => scheduleCamSync());
+            const attrOpt = { attributes: true, attributeFilter: ['style', 'class'] };
+            camObs.observe(el, attrOpt);
+            if (el.parentElement) camObs.observe(el.parentElement, { childList: true });
+            for (const a of camChatAncestors(el)) camObs.observe(a, attrOpt);
+            const living = document.querySelector('[data-e2e="living-container"]');
+            if (living) camObs.observe(living, attrOpt);
+        } catch (e) {}
+    }
+    window.addEventListener('resize', () => {
+        if (camEl && config.detachCam) scheduleCamSync();
+    }, { passive: true });
+
     function applyCamDetach() {
         if (!(isLiveHost || isLivePage())) return;
         if (camDrag || camResize) return;    // 拖动/改大小中别毎 1.5s 把它掰回去
@@ -8734,13 +8892,20 @@
         let el = camSelectorEl();
         if (!el && camEl && camEl.isConnected) el = camEl;
         if (!el) el = camAutoEl();
-        if (!el) { camEl = null; return; }
+        if (!el) { clearCamAncestors(); unwatchCamTree(); camEl = null; return; }
         if (el !== camEl) {
             if (camEl && camEl.isConnected) clearCamBox(camEl);
             camEl = el;
         }
-        /* React 重渲染会抹掉 inline 样式：每轮补一次（1500ms 一次，肉眼无感） */
+        /* 先保活被聊天室折叠藏掉的祖先，再量尺寸和偏移 */
+        camEnsureAncestors(el);
+        watchCamTree(el);
+        /* React 重渲染会抹掉 inline 样式：由监听 + 轮询共同兜底 */
         const nat = camNatSize(el);
+        if (!nat) {
+            if (camObs) camObs.takeRecords();
+            return;
+        }
         let r = null;
         try { r = el.getBoundingClientRect(); } catch (e) {}
         let pos = camPosRead() || {};
@@ -8763,6 +8928,7 @@
         camPosSave({ v: 2, left: Math.round(pos.left), top: Math.round(pos.top),
                      k: Number((view.k || k).toFixed(4)),
                      natW: nat.w, natH: nat.h });
+        if (camObs) camObs.takeRecords();
     }
 
     /* v9.33：缩放改成「拖四个角」—— 不再放那个小方块把手。
@@ -8897,6 +9063,7 @@
             if (camEl.__gmCamCursor !== 'move') {
                 camEl.__gmCamCursor = 'move';
                 camEl.style.setProperty('cursor', 'move', 'important');
+                if (camObs) camObs.takeRecords();
             }
             return;
         }
@@ -8904,6 +9071,7 @@
         if (camEl.__gmCamCursor === cur) return;
         camEl.__gmCamCursor = cur;
         camEl.style.setProperty('cursor', cur, 'important');
+        if (camObs) camObs.takeRecords();
     }
     window.addEventListener('pointerdown', camDragStart, true);
     window.addEventListener('pointermove', camDragMove, true);
@@ -12193,7 +12361,7 @@
             </select>`;
 
         panel.innerHTML = `
-            <h3><span>抖音网页版个人优化 <small>v9.55</small></span><span id="gm-panel-close" title="关闭">×</span></h3>
+            <h3><span>抖音网页版个人优化 <small>v9.57</small></span><span id="gm-panel-close" title="关闭">×</span></h3>
             <div class="gm-tabs" id="gm-tabs">
                 <button type="button" class="gm-tab active" data-tab="main">常用</button>
                 <button type="button" class="gm-tab" data-tab="clean">清理</button>
@@ -12737,4 +12905,4 @@
         }
     } catch (e) {}
 
-})();
+})(typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
